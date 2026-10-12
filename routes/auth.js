@@ -84,6 +84,33 @@ router.post('/login', async (req, res) => {
   }
 })
 
+// 获取当前登录账号信息（含实时状态，供插件校验登录/停用）
+router.get('/profile', authMiddleware, async (req, res) => {
+  try {
+    const [users] = await pool.query('SELECT id, username, status, is_admin FROM `user` WHERE id = ?', [req.userId])
+    if (users.length === 0) {
+      return res.json({ code: 401, msg: '账号不存在，请重新登录' })
+    }
+    const u = users[0]
+    if (u.status === 0) {
+      return res.json({ code: 403, msg: '账号已停用，请联系管理员' })
+    }
+    res.json({
+      code: 0,
+      msg: 'ok',
+      data: {
+        userId: u.id,
+        username: u.username,
+        status: u.status,
+        isAdmin: u.is_admin === 1
+      }
+    })
+  } catch (err) {
+    console.error('获取账号信息错误:', err)
+    res.json({ code: -1, msg: '获取账号信息失败: ' + err.message })
+  }
+})
+
 // 修改用户名（需验证密码，且新用户名不能重复）
 router.post('/change-username', authMiddleware, async (req, res) => {
   try {

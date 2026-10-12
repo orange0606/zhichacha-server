@@ -570,7 +570,8 @@ router.post('/matchByAccount', auth, async (req, res) => {
     if (accounts.length > 0 && type !== 'address') {
       const ph = accounts.map(() => '?').join(',')
       const [rows] = await pool.query(
-        `SELECT o.* FROM \`order\` o
+        `SELECT o.id, o.shop_id, o.order_no, o.goods_name, o.goods_count, o.pay_amount, o.order_time,
+         o.buyer_account, o.buyer_name, o.buyer_address, o.buyer_phone FROM \`order\` o
          WHERE o.buyer_account IN (${ph})
          ORDER BY o.order_time DESC`,
         accounts
@@ -581,27 +582,58 @@ router.post('/matchByAccount', auth, async (req, res) => {
     // 第四步：全库查询地址匹配订单（智能模糊匹配）
     // 第四步：全库查询地址匹配订单（智能模糊匹配）
     const addressMatchMap = new Map()
-    // 过滤掉脱敏地址（带星号的），这些地址匹配不准，跳过
     const validAddresses = addresses.filter(addr => addr && !addr.includes('*'))
     if (validAddresses.length > 0 && type !== 'account') {
-      // 只查最近90天的订单，减少数据量
-      const sql = "SELECT id, shop_id, order_no, goods_name, goods_count, pay_amount, order_time, " +
-                  "buyer_account, buyer_name, buyer_address, buyer_phone " +
-                  "FROM `order` " +
-                  "WHERE buyer_address IS NOT NULL AND CHAR_LENGTH(buyer_address) >= 6 " +
-                  "AND buyer_address NOT LIKE '%*%' " +
-                  "AND order_time >= DATE_SUB(NOW(), INTERVAL 90 DAY) " +
-                  "ORDER BY order_time DESC"
-      const [allAddrOrders] = await pool.query(sql)
-      // 预处理全库地址（标准化一次）
-      const preprocessed = preprocessAddresses(allAddrOrders.map(o => o.buyer_address))
+      // 1) 只查去重后的地址+店铺（轻量），最近90天
+      const [distinctAddrRows] = await pool.query(
+        "SELECT DISTINCT buyer_address, shop_id FROM `order` " +
+        "WHERE buyer_address IS NOT NULL AND CHAR_LENGTH(buyer_address) >= 6 " +
+        "AND buyer_address NOT LIKE '%*%' " +
+        "AND order_time >= DATE_SUB(NOW(), INTERVAL 90 DAY)"
+      )
+      const distinctAddrs = distinctAddrRows.map(r => r.buyer_address)
+      const preprocessed = preprocessAddresses(distinctAddrs)
+
+      // 2) 内存匹配，收集每个自有地址命中的全库地址
+      const hitAddrSet = new Set()
+      const myAddrHitMap = {}
       validAddresses.forEach(addr => {
         if (!addr || addr.length < 6) return
         const matchedIndexes = batchMatchAddress(addr, preprocessed)
         if (matchedIndexes.length > 0) {
-          addressMatchMap.set(addr, matchedIndexes.map(i => allAddrOrders[i]))
+          const hitAddrs = [...new Set(matchedIndexes.map(i => distinctAddrs[i]))]
+          myAddrHitMap[addr] = hitAddrs
+          hitAddrs.forEach(a => hitAddrSet.add(a))
         }
       })
+
+      // 3) 只对命中的地址查完整订单详情（IN，数据量小）
+      if (hitAddrSet.size > 0) {
+        const hitList = [...hitAddrSet]
+        const ph = hitList.map(() => '?').join(',')
+        const [hitOrderRows] = await pool.query(
+          "SELECT id, shop_id, order_no, goods_name, goods_count, pay_amount, order_time, " +
+          "buyer_account, buyer_name, buyer_address, buyer_phone " +
+          "FROM `order` WHERE buyer_address IN (" + ph + ") " +
+          "AND order_time >= DATE_SUB(NOW(), INTERVAL 90 DAY) ORDER BY order_time DESC",
+          hitList
+        )
+        const orderGroup = {}
+        hitOrderRows.forEach(o => {
+          if (!orderGroup[o.buyer_address]) orderGroup[o.buyer_address] = []
+          orderGroup[o.buyer_address].push(o)
+        })
+        Object.keys(myAddrHitMap).forEach(addr => {
+          const merged = []
+          const seen = new Set()
+          myAddrHitMap[addr].forEach(ha => {
+            (orderGroup[ha] || []).forEach(o => {
+              if (!seen.has(o.order_no)) { seen.add(o.order_no); merged.push(o) }
+            })
+          })
+          if (merged.length > 0) addressMatchMap.set(addr, merged)
+        })
+      }
     }
 
     // 第五步：查询账号被举报次数
@@ -778,7 +810,9 @@ router.post('/matchByAccount', auth, async (req, res) => {
       }
     })
   } catch (err) {
+    console.error('账号/地址匹配错误:', err)
+    res.json({ code: -1, msg: '匹配失败: ' + err.message })
   }
 })
-module.exports = router
 
+module.exports = router
