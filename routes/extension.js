@@ -5,6 +5,7 @@ const path = require('path')
 const fs = require('fs')
 const pool = require('../config/db')
 const auth = require('../middleware/auth')
+const admin = require('../middleware/admin')
 
 // 日期格式化为 yyyy-MM-dd
 const formatDate = (d) => {
@@ -54,7 +55,7 @@ const upload = multer({
  * 发布新版本（需登录）
  * form-data: version, releaseDate, changelog, chromeFile, browser360File
  */
-router.post('/publish', auth, upload.fields([
+router.post('/publish', auth, admin, upload.fields([
   { name: 'chromeFile', maxCount: 1 },
   { name: 'browser360File', maxCount: 1 }
 ]), async (req, res) => {
@@ -106,6 +107,8 @@ router.get('/list', auth, async (req, res) => {
        LEFT JOIN user u ON e.created_by = u.id
        ORDER BY e.release_date DESC, e.id DESC`
     )
+    const [currentUserRows] = await pool.query('SELECT is_admin FROM `user` WHERE id = ?', [req.userId])
+    const isAdmin = currentUserRows.length > 0 && currentUserRows[0].is_admin === 1
     const list = rows.map(r => ({
       id: r.id,
       version: r.version,
@@ -119,7 +122,7 @@ router.get('/list', auth, async (req, res) => {
       downloadCount360: r.download_count_360,
       isPublished: r.is_published,
       publisherName: r.publisher_name || '未知',
-      canManage: String(r.created_by) === String(req.userId),
+      canManage: isAdmin && String(r.created_by) === String(req.userId),
       createTime: r.create_time
     }))
     res.json({ code: 0, data: list })
@@ -276,7 +279,7 @@ router.get('/download/:id/:type', async (req, res) => {
  * DELETE /api/extension/:id
  * 删除版本（需登录），同时删除文件
  */
-router.delete('/:id', auth, async (req, res) => {
+router.delete('/:id', auth, admin, async (req, res) => {
   try {
     const [rows] = await pool.query('SELECT * FROM extension_version WHERE id = ?', [req.params.id])
     if (rows.length === 0) {
@@ -311,7 +314,7 @@ router.delete('/:id', auth, async (req, res) => {
  * PUT /api/extension/toggle-publish/:id
  * 上架/下架版本（需登录）
  */
-router.put('/toggle-publish/:id', auth, async (req, res) => {
+router.put('/toggle-publish/:id', auth, admin, async (req, res) => {
   try {
     const [rows] = await pool.query('SELECT created_by FROM extension_version WHERE id = ?', [req.params.id])
     if (rows.length === 0) {

@@ -30,6 +30,7 @@ app.use('/api/report', require('./routes/report'))
 app.use('/api/dashboard', require('./routes/dashboard'))
 app.use('/api/risk', require('./routes/risk'))
 app.use('/api/extension', require('./routes/extension'))
+app.use('/api/ledger', require('./routes/ledger'))
 
 // 错误处理中间件
 app.use((err, req, res, next) => {

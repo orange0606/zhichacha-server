@@ -387,7 +387,9 @@ router.delete('/clearByShop', auth, async (req, res) => {
   }
 })
 
-// 批量导入订单【同店铺订单号存在则覆盖更新，不存在新增】
+// 批量导入订单【新普通订单新增；普通订单已存在直接跳过；仅已取消订单允许覆盖已有记录】
+// 已取消订单特殊规则：仅当该订单此前已入库（正常订单后被取消）才覆盖状态；首次出现就是已取消的，不入库、不风险检测、不生成关联
+// 待付款订单无论新旧都不入库
 router.post('/batchAdd', auth, async (req, res) => {
   const connection = await pool.getConnection()
   try {
@@ -413,7 +415,12 @@ router.post('/batchAdd', auth, async (req, res) => {
 
     let insertCount = 0
     let updateCount = 0
+    let skipCanceledCount = 0 // 首次出现即已取消，跳过不入库的条数
+    let skipExistingCount = 0 // 普通订单已存在，跳过不重复覆盖的条数
+    let skipPendingCount = 0 // 待付款订单，跳过不入库的条数
+    const skippedCanceledOrderNos = []
     const updateOrderNos = []
+    const processOrderNos = [] // 实际新增或取消覆盖成功的订单：只有这些才允许继续做风险检测/关联处理
 
     for (const item of list) {
       const {
@@ -426,8 +433,19 @@ router.post('/batchAdd', auth, async (req, res) => {
         buyer_name,
         buyer_phone,
         buyer_address,
-        order_time
+        order_time,
+        order_status
       } = item
+
+      const statusText = String(order_status || '').trim()
+      const isCanceled = statusText.indexOf('已取消') !== -1
+      const isPending = statusText.indexOf('待付款') !== -1
+
+      // 后端再兜底过滤待付款，避免旧版插件或其他调用方绕过前端过滤
+      if (isPending) {
+        skipPendingCount++
+        continue
+      }
 
       const [exist] = await connection.query(
         'SELECT id FROM `order` WHERE shop_id = ? AND order_no = ?',
@@ -435,6 +453,11 @@ router.post('/batchAdd', auth, async (req, res) => {
       )
 
       if (exist.length > 0) {
+        // 普通订单已存在：不重复覆盖，也不重复做风险检测；只有已取消状态允许覆盖原订单
+        if (!isCanceled) {
+          skipExistingCount++
+          continue
+        }
         await connection.query(
           `UPDATE \`order\` SET
             shop_name=?,
@@ -445,7 +468,8 @@ router.post('/batchAdd', auth, async (req, res) => {
             buyer_name=?,
             buyer_phone=?,
             buyer_address=?,
-            order_time=?
+            order_time=?,
+            order_status=?
           WHERE shop_id = ? AND order_no = ?`,
           [
             shop_name,
@@ -457,17 +481,23 @@ router.post('/batchAdd', auth, async (req, res) => {
             buyer_phone,
             buyer_address,
             order_time,
+            statusText,
             shop_id,
             order_no
           ]
         )
         updateCount++
         updateOrderNos.push(order_no)
+        processOrderNos.push(order_no)
+      } else if (isCanceled) {
+        // 库里没有该订单，说明不是“正常订单后被取消”，而是首次采集就已取消，按需求不保存
+        skipCanceledCount++
+        skippedCanceledOrderNos.push(order_no)
       } else {
         await connection.query(
-          `INSERT INTO \`order\` 
-          (shop_id, shop_name, order_no, goods_name, goods_count, pay_amount, buyer_account, buyer_name, buyer_phone, buyer_address, order_time)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT INTO \`order\`
+          (shop_id, shop_name, order_no, goods_name, goods_count, pay_amount, buyer_account, buyer_name, buyer_phone, buyer_address, order_time, order_status)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
           [
             shop_id,
             shop_name,
@@ -479,10 +509,12 @@ router.post('/batchAdd', auth, async (req, res) => {
             buyer_name,
             buyer_phone,
             buyer_address,
-            order_time
+            order_time,
+            statusText
           ]
         )
         insertCount++
+        processOrderNos.push(order_no)
       }
     }
 
@@ -492,6 +524,15 @@ router.post('/batchAdd', auth, async (req, res) => {
     if (updateCount > 0) {
       message += `，${updateCount}条订单已覆盖更新`
     }
+    if (skipCanceledCount > 0) {
+      message += `，${skipCanceledCount}条首次出现的已取消订单未入库`
+    }
+    if (skipExistingCount > 0) {
+      message += `，${skipExistingCount}条已存在普通订单未重复覆盖`
+    }
+    if (skipPendingCount > 0) {
+      message += `，${skipPendingCount}条待付款订单未入库`
+    }
 
     res.json({
       code: 0,
@@ -500,7 +541,12 @@ router.post('/batchAdd', auth, async (req, res) => {
         total: list.length,
         insert: insertCount,
         update: updateCount,
-        updateOrderNos
+        skipCanceled: skipCanceledCount,
+        skipExisting: skipExistingCount,
+        skipPending: skipPendingCount,
+        skippedCanceledOrderNos,
+        updateOrderNos,
+        processOrderNos
       }
     })
   } catch (err) {

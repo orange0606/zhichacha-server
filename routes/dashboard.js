@@ -4,6 +4,9 @@ const pool = require('../config/db')
 const auth = require('../middleware/auth')
 const { preprocessAddresses, batchMatchAddress } = require('../utils/addressMatcher')
 
+// 统计订单口径：历史无状态及空状态订单正常计入，仅排除已取消订单
+const validOrderStatus = alias => `(${alias}.order_status IS NULL OR TRIM(${alias}.order_status) = '' OR TRIM(${alias}.order_status) <> '已取消')`
+
 /**
  * 根据时间范围获取开始时间
  */
@@ -71,7 +74,7 @@ router.get('/overview', auth, async (req, res) => {
       `SELECT COUNT(*) as total, IFNULL(SUM(pay_amount), 0) as amount
        FROM \`order\` o
        JOIN shop s ON o.shop_id = s.shop_id
-       WHERE s.user_id = ?`,
+       WHERE s.user_id = ? AND ${validOrderStatus('o')}`,
       [req.userId]
     )
     const totalOrders = orderRows[0].total || 0
@@ -89,7 +92,7 @@ router.get('/overview', auth, async (req, res) => {
         const ph = shopIds.map(() => '?').join(',')
         // 获取用户所有订单
         const [allUserOrders] = await pool.query(
-          `SELECT id, buyer_account, buyer_address FROM \`order\` WHERE shop_id IN (${ph})`,
+          `SELECT id, buyer_account, buyer_address FROM \`order\` o WHERE o.shop_id IN (${ph}) AND ${validOrderStatus('o')}`,
           shopIds
         )
         // 去重账号和地址
@@ -152,14 +155,19 @@ router.get('/overview', auth, async (req, res) => {
 
 /**
  * 各店铺订单统计
- * GET /api/dashboard/shop-stats?range=today|yesterday|7d|15d|30d
- * 返回每个店铺的订单数和订单金额
+ * GET /api/dashboard/shop-stats?range=today|yesterday|7d|15d|30d&shopId=可选店铺ID
+ * 返回每个店铺的订单数和订单金额；传 shopId 时只统计当前账号下的指定店铺
  */
 router.get('/shop-stats', auth, async (req, res) => {
   try {
     const range = req.query.range || 'today'
+    const shopId = String(req.query.shopId || '').trim()
     const startTime = getStartTime(range)
     const endTime = getEndTime(range)
+    // 管理看板不传 shopId 时仍返回全部店铺；小泷传 shopId 时增加店铺过滤，且始终受当前账号限制
+    const shopFilter = shopId ? ' AND s.shop_id = ?' : ''
+    const queryParams = [startTime, endTime, req.userId]
+    if (shopId) queryParams.push(shopId)
 
     const [rows] = await pool.query(
       `SELECT
@@ -168,17 +176,17 @@ router.get('/shop-stats', auth, async (req, res) => {
         COUNT(o.id) as order_count,
         IFNULL(SUM(o.pay_amount), 0) as order_amount
        FROM shop s
-       LEFT JOIN \`order\` o ON s.shop_id = o.shop_id AND o.order_time >= ? AND o.order_time <= ?
-       WHERE s.user_id = ?
+       LEFT JOIN \`order\` o ON s.shop_id = o.shop_id AND o.order_time >= ? AND o.order_time <= ? AND ${validOrderStatus('o')}
+       WHERE s.user_id = ?${shopFilter}
        GROUP BY s.shop_id, s.shop_name
        ORDER BY order_count DESC`,
-      [startTime, endTime, req.userId]
+      queryParams
     )
 
     const list = rows.map(r => ({
       shopId: r.shop_id,
       shopName: r.shop_name,
-      orderCount: r.order_count,
+      orderCount: Number(r.order_count) || 0,
       orderAmount: Number(r.order_amount) || 0
     }))
 
@@ -190,6 +198,7 @@ router.get('/shop-stats', auth, async (req, res) => {
       code: 0,
       data: {
         range,
+        shopId: shopId || '',
         list,
         totalCount,
         totalAmount
@@ -279,8 +288,8 @@ router.get('/risk-check', auth, async (req, res) => {
     const [myOrders] = await pool.query(
       `SELECT id, shop_id, shop_name, order_no, goods_name, goods_count, pay_amount,
               order_time, buyer_account, buyer_name, buyer_phone, buyer_address
-       FROM \`order\`
-       WHERE shop_id IN (${shopPlaceholders}) AND order_time >= ? AND order_time <= ?
+       FROM \`order\` o
+       WHERE o.shop_id IN (${shopPlaceholders}) AND o.order_time >= ? AND o.order_time <= ? AND ${validOrderStatus('o')}
        ORDER BY order_time DESC`,
       [...myShopIds, startTime, endTime]
     )
@@ -302,8 +311,8 @@ router.get('/risk-check', auth, async (req, res) => {
     // 4. 全库查询这些账号的所有订单（所有用户的店铺）
     const accountPlaceholders = myAccounts.map(() => '?').join(',')
     const [allAccountOrders] = await pool.query(
-      `SELECT shop_id, buyer_account FROM \`order\`
-       WHERE buyer_account IN (${accountPlaceholders})`,
+      `SELECT shop_id, buyer_account FROM \`order\` o
+       WHERE o.buyer_account IN (${accountPlaceholders}) AND ${validOrderStatus('o')}`,
       myAccounts
     )
 
@@ -311,9 +320,9 @@ router.get('/risk-check', auth, async (req, res) => {
     let allAddressOrders = []
     if (myAddresses.length > 0) {
       const [allAddrRows] = await pool.query(
-        `SELECT shop_id, buyer_address FROM \`order\`
-         WHERE buyer_address IS NOT NULL AND CHAR_LENGTH(buyer_address) >= 6
-           AND buyer_address NOT LIKE '%*%'`
+        `SELECT shop_id, buyer_address FROM \`order\` o
+         WHERE o.buyer_address IS NOT NULL AND CHAR_LENGTH(o.buyer_address) >= 6
+           AND o.buyer_address NOT LIKE '%*%' AND ${validOrderStatus('o')}`
       )
       const preprocessed = preprocessAddresses(allAddrRows.map(o => o.buyer_address))
       const matchedMap = new Map()
