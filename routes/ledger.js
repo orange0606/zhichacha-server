@@ -15,7 +15,7 @@ function pickEnum(val, list, fallback) {
   return list.indexOf(val) !== -1 ? val : null
 }
 
-// 列表：tab=unfinished(待处理+已处理)/finished(已完结)/all；支持关键词/店铺/类型/状态筛选 + 分页
+// 列表：tab=unfinished(待处理+已处理)/finished(已完结)/all；支持关键词/店铺/类型/状态筛选 + 分页；未完结按高/中/低紧急程度及创建时间正序，其余页签按创建时间倒序
 router.get('/list', auth, async (req, res) => {
   try {
     const tab = req.query.tab || 'unfinished'
@@ -41,10 +41,14 @@ router.get('/list', auth, async (req, res) => {
       params.push(like, like, like, like, like, like, like, like)
     }
     const whereSql = where.join(' AND ')
+    // 未完结优先处理高紧急程度及较早创建的记录；已完结和全部保持最新创建优先
+    const orderSql = tab === 'unfinished'
+      ? "CASE urgency WHEN '高' THEN 0 WHEN '中' THEN 1 ELSE 2 END ASC, created_at ASC, id ASC"
+      : 'created_at DESC, id DESC'
 
     const [cnt] = await pool.query('SELECT COUNT(*) AS total FROM express_ledger WHERE ' + whereSql, params)
     const [rows] = await pool.query(
-      'SELECT * FROM express_ledger WHERE ' + whereSql + ' ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?',
+      'SELECT * FROM express_ledger WHERE ' + whereSql + ' ORDER BY ' + orderSql + ' LIMIT ? OFFSET ?',
       params.concat([pageSize, (page - 1) * pageSize])
     )
     res.json({ code: 0, data: { list: rows, total: cnt[0].total, page, pageSize } })
@@ -54,12 +58,16 @@ router.get('/list', auth, async (req, res) => {
   }
 })
 
-// 各 tab 计数（用于顶部统计卡）
+// 各 tab 计数（用于顶部统计卡）；可选shopId与列表店铺筛选保持一致，不传仍统计全部店铺
 router.get('/counts', auth, async (req, res) => {
   try {
+    const shopId = String(req.query.shopId || '').trim()
+    const where = ['user_id = ?']
+    const params = [req.userId]
+    if (shopId) { where.push('shop_id = ?'); params.push(shopId) }
     const [rows] = await pool.query(
-      "SELECT status, COUNT(*) AS n FROM express_ledger WHERE user_id = ? GROUP BY status",
-      [req.userId]
+      'SELECT status, COUNT(*) AS n FROM express_ledger WHERE ' + where.join(' AND ') + ' GROUP BY status',
+      params
     )
     const map = { '待处理': 0, '已处理': 0, '已完结': 0 }
     rows.forEach(r => { map[r.status] = r.n })
@@ -113,12 +121,20 @@ router.post('/add', auth, async (req, res) => {
       if (!shopName) shopName = own[0].shop_name
     }
 
+    // 同一用户的同一订单号，每种类型只允许新增一次；已完结记录同样参与查重
+    const [duplicates] = await pool.query(
+      'SELECT id FROM express_ledger WHERE user_id = ? AND order_no = ? AND type = ? LIMIT 1',
+      [req.userId, orderNo, type]
+    )
+    if (duplicates.length) return res.json({ code: -1, msg: '该订单号已存在“' + type + '”类型台账，不能重复新增' })
+
     await pool.query(
       'INSERT INTO express_ledger (user_id, shop_id, shop_name, order_no, goods_name, buy_order_no, express_no, express_company, resend_no, resend_company, type, status, urgency, notified, remark) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       [req.userId, shopId, shopName, orderNo, String(b.goods_name || '').slice(0, 255), String(b.buy_order_no || '').slice(0, 64), String(b.express_no || '').slice(0, 64), String(b.express_company || '').slice(0, 64), String(b.resend_no || '').slice(0, 64), String(b.resend_company || '').slice(0, 64), type, status, urgency, notified, remark]
     )
     res.json({ code: 0, msg: '新增台账成功' })
   } catch (err) {
+    if (err && err.code === 'ER_DUP_ENTRY') return res.json({ code: -1, msg: '该订单号已存在相同类型台账，不能重复新增' })
     console.error('新增台账错误:', err)
     res.json({ code: -1, msg: '新增台账失败: ' + err.message })
   }
